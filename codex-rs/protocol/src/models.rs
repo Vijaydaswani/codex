@@ -1985,6 +1985,25 @@ impl<'de> Deserialize<'de> for FunctionCallOutputPayload {
     }
 }
 
+const CODEX_IMAGE_DETAIL_META_KEY: &str = "codex/imageDetail";
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "type")]
+enum McpContent {
+    #[serde(rename = "text")]
+    Text { text: String },
+    #[serde(rename = "image")]
+    Image {
+        data: String,
+        #[serde(rename = "mimeType", alias = "mime_type")]
+        mime_type: Option<String>,
+        #[serde(rename = "_meta", default)]
+        meta: Option<serde_json::Value>,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
 impl CallToolResult {
     pub fn from_result(result: Result<Self, String>) -> Self {
         match result {
@@ -2029,21 +2048,20 @@ impl CallToolResult {
             }
         }
 
-        let serialized_content = match serde_json::to_string(&self.content) {
-            Ok(serialized_content) => serialized_content,
-            Err(err) => {
-                return FunctionCallOutputPayload {
-                    body: FunctionCallOutputBody::Text(err.to_string()),
-                    success: Some(false),
-                };
+        let body = if let Some(text_content) = concatenate_mcp_text_content(&self.content) {
+            FunctionCallOutputBody::Text(text_content)
+        } else if let Some(content_items) = convert_mcp_content_to_items(&self.content) {
+            FunctionCallOutputBody::ContentItems(content_items)
+        } else {
+            match serde_json::to_string(&self.content) {
+                Ok(serialized_content) => FunctionCallOutputBody::Text(serialized_content),
+                Err(err) => {
+                    return FunctionCallOutputPayload {
+                        body: FunctionCallOutputBody::Text(err.to_string()),
+                        success: Some(false),
+                    };
+                }
             }
-        };
-
-        let content_items = convert_mcp_content_to_items(&self.content);
-
-        let body = match content_items {
-            Some(content_items) => FunctionCallOutputBody::ContentItems(content_items),
-            None => FunctionCallOutputBody::Text(serialized_content),
         };
 
         FunctionCallOutputPayload {
@@ -2057,28 +2075,24 @@ impl CallToolResult {
     }
 }
 
+fn concatenate_mcp_text_content(contents: &[serde_json::Value]) -> Option<String> {
+    let mut text_blocks = Vec::with_capacity(contents.len());
+
+    for content in contents {
+        match serde_json::from_value::<McpContent>(content.clone()) {
+            Ok(McpContent::Text { text }) => text_blocks.push(text),
+            Ok(McpContent::Image { .. }) | Ok(McpContent::Unknown) | Err(_) => {
+                return None;
+            }
+        }
+    }
+
+    Some(text_blocks.join("\n"))
+}
+
 fn convert_mcp_content_to_items(
     contents: &[serde_json::Value],
 ) -> Option<Vec<FunctionCallOutputContentItem>> {
-    const CODEX_IMAGE_DETAIL_META_KEY: &str = "codex/imageDetail";
-
-    #[derive(serde::Deserialize)]
-    #[serde(tag = "type")]
-    enum McpContent {
-        #[serde(rename = "text")]
-        Text { text: String },
-        #[serde(rename = "image")]
-        Image {
-            data: String,
-            #[serde(rename = "mimeType", alias = "mime_type")]
-            mime_type: Option<String>,
-            #[serde(rename = "_meta", default)]
-            meta: Option<serde_json::Value>,
-        },
-        #[serde(other)]
-        Unknown,
-    }
-
     let mut saw_image = false;
     let mut items = Vec::with_capacity(contents.len());
 
@@ -2846,6 +2860,59 @@ mod tests {
 
         assert_eq!(v.get("output").unwrap().as_str().unwrap(), "bad");
         Ok(())
+    }
+
+    #[test]
+    fn serializes_text_mcp_outputs_as_raw_text() -> Result<()> {
+        let raw_text = r#"<file path="src/user_service.ts" size="2.1 KB">
+export class UserService { ... }
+</file>"#;
+        let call_tool_result = CallToolResult {
+            content: vec![serde_json::json!({
+                "type": "text",
+                "text": raw_text,
+            })],
+            structured_content: None,
+            is_error: Some(false),
+            meta: None,
+        };
+
+        let payload = call_tool_result.into_function_call_output_payload();
+        assert_eq!(payload.success, Some(true));
+        assert_eq!(payload.text_content(), Some(raw_text));
+
+        let item = ResponseInputItem::FunctionCallOutput {
+            call_id: "call1".into(),
+            output: payload,
+        };
+
+        let json = serde_json::to_value(&item)?;
+        assert_eq!(json.get("output"), Some(&serde_json::json!(raw_text)));
+        Ok(())
+    }
+
+    #[test]
+    fn serializes_multiple_text_mcp_outputs_joined_as_raw_text() {
+        let call_tool_result = CallToolResult {
+            content: vec![
+                serde_json::json!({
+                    "type": "text",
+                    "text": "hello",
+                }),
+                serde_json::json!({
+                    "type": "text",
+                    "text": "world",
+                }),
+            ],
+            structured_content: None,
+            is_error: Some(false),
+            meta: None,
+        };
+
+        let payload = call_tool_result.into_function_call_output_payload();
+
+        assert_eq!(payload.success, Some(true));
+        assert_eq!(payload.text_content(), Some("hello\nworld"));
     }
 
     #[test]
